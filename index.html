@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#0D1117">
+<title>J5 vs el Tranque</title>
+<meta name="claude:search" content="Juego arcade de carreras para el navegador: manejas un J5 visto desde arriba y esquivas carros, taxis, motos y buses de colores en una carretera de cuatro carriles. Cada cierto tiempo llega un tranque y la vía se llena. Se juega arrastrando el dedo o con las flechas, y guarda el récord.">
+<style>
+  html, body { margin: 0; height: 100%; background: #0D1117; overflow: hidden; touch-action: none; -webkit-user-select: none; user-select: none; }
+  body { display: flex; align-items: center; justify-content: center; font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; }
+  canvas { display: block; image-rendering: pixelated; }
+  #ui { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; color: #E6EDF3; text-align: center; pointer-events: none; padding: 24px; box-sizing: border-box; background: rgba(13,17,23,0.82); }
+  .hidden { display: none !important; }
+  #ui h1 { margin: 0; font-size: clamp(30px, 9vw, 44px); line-height: 1.05; }
+  #ui h1 span { color: #39D353; }
+  #ui p { margin: 0; font-size: 15px; color: #8B949E; max-width: 320px; line-height: 1.4; }
+  #ui .big { font-size: 22px; color: #E6EDF3; }
+  .row { display: flex; gap: 10px; pointer-events: auto; flex-wrap: wrap; justify-content: center; }
+  button { pointer-events: auto; font: inherit; font-size: 16px; font-weight: 700; padding: 12px 20px; border-radius: 10px; border: 2px solid #30363D; background: #161B22; color: #E6EDF3; cursor: pointer; min-height: 48px; }
+  button.primary { background: #238636; border-color: #2EA043; }
+  button[aria-pressed="true"] { border-color: #39D353; color: #39D353; }
+  #hud { position: fixed; top: 10px; left: 0; right: 0; display: flex; justify-content: space-between; padding: 0 14px; color: #E6EDF3; font-size: 15px; font-weight: 700; pointer-events: none; text-shadow: 0 1px 2px #000; }
+  #pausa { pointer-events: auto; position: fixed; top: 8px; right: 50%; transform: translateX(50%); min-height: 36px; padding: 4px 12px; font-size: 14px; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Juego: esquiva los carros con tu J5"></canvas>
+<div id="hud" class="hidden"><div id="dist">0 m</div><div id="best">Récord 0 m</div></div>
+<button id="pausa" class="hidden" aria-label="Pausar">II</button>
+<div id="ui">
+  <h1>J5 <span>vs</span><br>el Tranque</h1>
+  <p>Esquiva los carros, buses y taxis. Arrastra el dedo (o usa ← →) para moverte. Después de 400 m, ¡algunos cambian de carril!</p>
+  <p class="big" id="msg"></p>
+  <div class="row" role="group" aria-label="Color del J5">
+    <button id="cNegro" aria-pressed="true">Negro</button>
+    <button id="cBlanco" aria-pressed="false">Blanco y negro</button>
+  </div>
+  <div class="row"><button id="jugar" class="primary">Jugar</button><button id="compartir" class="hidden">Compartir</button></div>
+  <p id="pie">git push origin j5</p>
+</div>
+<script>
+(() => {
+  const W = 360, H = 640;                 // tamaño lógico
+  const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+  const $ = (id) => document.getElementById(id);
+  const ui = $('ui'), hud = $('hud'), msg = $('msg'), btnPausa = $('pausa'), btnShare = $('compartir');
+  let scale = 1;
+  function resize() {
+    const s = Math.min(innerWidth / W, innerHeight / H);
+    scale = s; const dpr = window.devicePixelRatio || 1;
+    cv.style.width = W * s + 'px'; cv.style.height = H * s + 'px';
+    cv.width = Math.round(W * s * dpr); cv.height = Math.round(H * s * dpr);
+    ctx.setTransform(s * dpr, 0, 0, s * dpr, 0, 0);
+  }
+  addEventListener('resize', resize); resize();
+
+  // ---- almacenamiento seguro ----
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+  };
+  let best = +store.get('j5-record', 0) || 0;
+  let colorJ5 = store.get('j5-color', 'negro');
+  function pintarColor() { $('cNegro').setAttribute('aria-pressed', colorJ5 === 'negro'); $('cBlanco').setAttribute('aria-pressed', colorJ5 === 'blanco'); }
+  $('cNegro').onclick = () => { colorJ5 = 'negro'; store.set('j5-color', colorJ5); pintarColor(); };
+  $('cBlanco').onclick = () => { colorJ5 = 'blanco'; store.set('j5-color', colorJ5); pintarColor(); };
+  pintarColor();
+
+  // ---- carretera ----
+  const ROAD_L = 40, ROAD_R = 320, LANES = 4, LANE_W = (ROAD_R - ROAD_L) / LANES;
+  const laneX = (i) => ROAD_L + LANE_W * (i + 0.5);
+  const DIST_CAMBIOS = 400;   // metros a partir de los cuales los vehículos cambian de carril
+
+  // ---- estado ----
+  let state = 'menu', t = 0, speed, dist, cars, player, targetX, libre, filaTop, tranqueT, tranqueOn, flash, banner, cambiosOn, palms, shake, last;
+  function reset() {
+    speed = 260; dist = 0; cars = []; libre = 1 + ((Math.random() * 2) | 0); filaTop = null; tranqueT = 18; tranqueOn = 0; flash = 0; banner = ''; cambiosOn = false; shake = 0;
+    player = { x: W / 2, y: H - 120, w: 38, h: 70 };
+    targetX = player.x;
+    palms = []; for (let i = 0; i < 10; i++) palms.push({ y: i * 70, side: i % 2 });
+  }
+  reset();
+
+  // ---- tipos de vehículos ----
+  const SEDANES = ['#D73A49', '#0969DA', '#8C959F', '#F0F6FC', '#2DA44E', '#8250DF', '#BF8700'];
+  function nuevoVehiculo(lane) {
+    const r = Math.random();
+    let v;
+    if (r < 0.14) v = { tipo: 'bus', w: 46, h: 120 };
+    else if (r < 0.32) v = { tipo: 'taxi', w: 36, h: 64, color: '#F4C20D' };
+    else if (r < 0.42) v = { tipo: 'moto', w: 18, h: 36, color: '#E6EDF3' };
+    else v = { tipo: 'sedan', w: 36, h: 64, color: SEDANES[(Math.random() * SEDANES.length) | 0] };
+    v.x = laneX(lane) + (v.tipo === 'moto' ? (Math.random() - 0.5) * 10 : 0);
+    v.y = -v.h;
+    v.lane = lane;
+    v.hue = (Math.random() * 360) | 0;
+    return v;
+  }
+
+  // ---- dibujo ----
+  if (!ctx.roundRect) ctx.roundRect = function (x, y, w, h) { this.rect(x, y, w, h); };
+  function rr(x, y, w, h, r, fill) { ctx.fillStyle = fill; ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill(); }
+  function dibujarJ5(x, y) {
+    const w = player.w, h = player.h, l = x - w / 2, tp = y - h / 2;
+    const cuerpo = colorJ5 === 'negro' ? '#111418' : '#F4F6F8';
+    const techo = '#0B0D10';
+    rr(l + 3, tp + 4, w, h, 9, 'rgba(0,0,0,0.35)');                // sombra
+    rr(l, tp, w, h, 9, cuerpo);                                    // carrocería
+    rr(l - 3, tp + 12, 4, 13, 2, '#000'); rr(l + w - 1, tp + 12, 4, 13, 2, '#000');   // llantas
+    rr(l - 3, tp + h - 24, 4, 13, 2, '#000'); rr(l + w - 1, tp + h - 24, 4, 13, 2, '#000');
+    rr(l + 5, tp + 14, w - 10, 13, 4, '#3D5A73');                  // parabrisas
+    rr(l + 5, tp + 27, w - 10, 26, 3, techo);                      // techo negro
+    ctx.fillStyle = '#39D353'; ctx.fillRect(l + 8, tp + 31, w - 16, 3); ctx.fillRect(l + 8, tp + 46, w - 16, 3); // rieles
+    rr(l + 6, tp + 53, w - 12, 9, 3, '#3D5A73');                   // vidrio trasero
+    ctx.fillStyle = '#FFF7C2'; ctx.fillRect(l + 4, tp + 2, 9, 4); ctx.fillRect(l + w - 13, tp + 2, 9, 4);  // faros
+    ctx.fillStyle = '#FF3B30'; ctx.fillRect(l + 3, tp + h - 5, w - 6, 3);                                  // luz trasera continua
+    ctx.fillStyle = colorJ5 === 'negro' ? '#E6EDF3' : '#111418';
+    ctx.font = 'bold 11px ui-monospace, monospace'; ctx.textAlign = 'center'; ctx.fillText('J5', x, tp + 42);
+  }
+  function direccional(v) {
+    if (!v.cambio || ((v.cambio.t * 6) | 0) % 2) return;
+    const x = v.cambio.dir < 0 ? v.x - v.w / 2 - 2 : v.x + v.w / 2 - 4;
+    ctx.fillStyle = '#FFA657'; ctx.fillRect(x, v.y + 1, 6, 6); ctx.fillRect(x, v.y + v.h - 7, 6, 6);
+  }
+  function dibujarVehiculo(v) {
+    dibujarVehiculoBase(v); direccional(v);
+  }
+  function dibujarVehiculoBase(v) {
+    const l = v.x - v.w / 2, tp = v.y;
+    rr(l + 3, tp + 4, v.w, v.h, 6, 'rgba(0,0,0,0.3)');
+    if (v.tipo === 'bus') {                                         // "diablo rojo"
+      rr(l, tp, v.w, v.h, 6, `hsl(${v.hue} 85% 52%)`);
+      for (let k = 0; k < 5; k++) { ctx.fillStyle = `hsl(${(v.hue + 60 * k) % 360} 90% 58%)`; ctx.fillRect(l + 3, tp + 16 + k * 20, v.w - 6, 7); }
+      rr(l + 5, tp + v.h - 18, v.w - 10, 12, 3, '#22303C');
+      ctx.fillStyle = '#FF3B30'; ctx.fillRect(l + 3, tp + 2, 7, 4); ctx.fillRect(l + v.w - 10, tp + 2, 7, 4);
+      return;
+    }
+    if (v.tipo === 'moto') {
+      rr(l + 5, tp, 8, v.h, 4, '#111'); rr(l, tp + 10, v.w, 16, 5, v.color); rr(l + 4, tp + 12, 10, 10, 5, '#D73A49');
+      return;
+    }
+    rr(l, tp, v.w, v.h, 7, v.color);
+    rr(l + 5, tp + 8, v.w - 10, 10, 3, '#22303C');                 // vidrio trasero (viene de espaldas)
+    rr(l + 5, tp + v.h - 22, v.w - 10, 12, 3, '#22303C');
+    ctx.fillStyle = '#FF3B30'; ctx.fillRect(l + 3, tp + 2, 7, 3); ctx.fillRect(l + v.w - 10, tp + 2, 7, 3);
+    if (v.tipo === 'taxi') { rr(v.x - 8, tp + 26, 16, 7, 2, '#111'); ctx.fillStyle = '#F4C20D'; ctx.font = 'bold 6px monospace'; ctx.textAlign = 'center'; ctx.fillText('TAXI', v.x, tp + 32); }
+  }
+  let dash = 0;
+  function dibujarCarretera(dt) {
+    ctx.fillStyle = '#1F6F3A'; ctx.fillRect(0, 0, W, H);                       // monte
+    ctx.fillStyle = '#3A3F45'; ctx.fillRect(ROAD_L, 0, ROAD_R - ROAD_L, H);     // asfalto
+    ctx.fillStyle = '#F0F6FC'; ctx.fillRect(ROAD_L + 3, 0, 4, H); ctx.fillRect(ROAD_R - 7, 0, 4, H);
+    dash = (dash + speed * dt) % 48;
+    ctx.fillStyle = '#E3B341';
+    for (let i = 1; i < LANES; i++) {
+      const x = ROAD_L + LANE_W * i - 2;
+      for (let y = -48 + dash; y < H; y += 48) ctx.fillRect(x, y, 4, 24);
+    }
+    for (const p of palms) {                                                    // palmeras
+      p.y += speed * dt * 0.9; if (p.y > H + 40) p.y -= 700;
+      const x = p.side ? W - 20 : 20;
+      ctx.fillStyle = '#7A5A2E'; ctx.beginPath(); ctx.arc(x, p.y, 5, 0, 7); ctx.fill();
+      ctx.fillStyle = '#2EA043';
+      for (let a = 0; a < 5; a++) { const an = a * 1.256 + p.y * 0.002; ctx.beginPath(); ctx.ellipse(x + Math.cos(an) * 9, p.y + Math.sin(an) * 9, 9, 4, an, 0, 7); ctx.fill(); }
+    }
+  }
+
+  // ---- controles ----
+  const keys = {};
+  addEventListener('keydown', (e) => {
+    if (['ArrowLeft', 'ArrowRight', 'a', 'd', 'A', 'D'].includes(e.key)) { keys[e.key.toLowerCase()] = true; e.preventDefault(); }
+    if ((e.key === ' ' || e.key === 'Enter') && state !== 'jugando') { e.preventDefault(); start(); }
+    if (e.key === 'p' || e.key === 'Escape') togglePausa();
+  });
+  addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
+  function aLogico(clientX) { const r = cv.getBoundingClientRect(); return (clientX - r.left) / scale; }
+  cv.addEventListener('pointerdown', (e) => { if (state === 'jugando') targetX = aLogico(e.clientX); });
+  cv.addEventListener('pointermove', (e) => { if (state === 'jugando' && (e.buttons || e.pointerType === 'touch')) targetX = aLogico(e.clientX); });
+
+  // ---- ciclo ----
+  function start() {
+    reset(); state = 'jugando'; ui.classList.add('hidden'); hud.classList.remove('hidden'); btnPausa.classList.remove('hidden');
+    last = performance.now(); requestAnimationFrame(loop);
+  }
+  function togglePausa() {
+    if (state === 'jugando') { state = 'pausa'; msg.textContent = 'En pausa'; $('jugar').textContent = 'Seguir'; mostrarMenu(false); }
+    else if (state === 'pausa') { state = 'jugando'; ui.classList.add('hidden'); last = performance.now(); requestAnimationFrame(loop); }
+  }
+  function mostrarMenu(fin) {
+    ui.classList.remove('hidden'); btnShare.classList.toggle('hidden', !fin);
+  }
+  $('jugar').onclick = () => (state === 'pausa' ? togglePausa() : start());
+  btnPausa.onclick = togglePausa;
+  document.addEventListener('visibilitychange', () => { if (document.hidden && state === 'jugando') togglePausa(); });
+  btnShare.onclick = async () => {
+    const texto = `Recorrí ${Math.floor(dist)} m con el J5 esquivando el tranque. ¿Me ganas?`;
+    try { if (navigator.share) await navigator.share({ title: 'J5 vs el Tranque', text: texto, url: location.href }); else { await navigator.clipboard.writeText(texto + ' ' + location.href); btnShare.textContent = '¡Copiado!'; } } catch (e) {}
+  };
+
+  const FRASES = ['¡Chocaste! El tranque gana esta vez.', 'Error 409: conflicto en el carril.', 'git revert choque… no disponible.', 'Segmentation fault en la Interamericana.', 'El tranque te hizo merge.'];
+  function gameOver() {
+    state = 'fin'; shake = 0;
+    const m = Math.floor(dist);
+    const nuevo = m > best; if (nuevo) { best = m; store.set('j5-record', best); }
+    msg.textContent = `${FRASES[(Math.random() * FRASES.length) | 0]}\n${m} m${nuevo ? ' · ¡nuevo récord!' : ''}`;
+    msg.style.whiteSpace = 'pre-line';
+    $('jugar').textContent = 'Otra vez'; btnShare.textContent = 'Compartir';
+    btnPausa.classList.add('hidden'); mostrarMenu(true);
+  }
+
+  function update(dt) {
+    t += dt;
+    speed = Math.min(560, speed + dt * 6);
+    dist += speed * dt / 12;
+    // movimiento
+    if (keys['arrowleft'] || keys['a']) targetX = player.x - 300 * dt * 2;
+    if (keys['arrowright'] || keys['d']) targetX = player.x + 300 * dt * 2;
+    targetX = Math.max(ROAD_L + player.w / 2 + 6, Math.min(ROAD_R - player.w / 2 - 6, targetX));
+    player.x += (targetX - player.x) * Math.min(1, dt * 12);
+    // tranque
+    tranqueT -= dt;
+    if (tranqueT <= 0 && !tranqueOn) { tranqueOn = 6; flash = 1.6; banner = '¡TRANQUE!'; tranqueT = 22 + Math.random() * 10; }
+    if (tranqueOn) tranqueOn = Math.max(0, tranqueOn - dt);
+    // aparecer: el tráfico llega en filas; cada fila deja libre al menos un carril,
+    // y el carril libre solo se corre de a uno, con espacio suficiente para cambiarse.
+    const flujo = speed * 0.55;                       // velocidad con la que bajan los carros
+    if (filaTop !== null) filaTop += flujo * dt;
+    const hueco = tranqueOn ? 180 : Math.max(200, 320 - t * 1.6);
+    if (filaTop === null || filaTop >= hueco) {
+      libre = Math.max(0, Math.min(LANES - 1, libre + [-1, 0, 0, 1][(Math.random() * 4) | 0]));
+      const n = tranqueOn ? 3 : (Math.random() < Math.min(0.55, 0.15 + t * 0.008) ? 2 : 1);
+      const otros = [0, 1, 2, 3].filter((l) => l !== libre).sort(() => Math.random() - 0.5);
+      // fuera del tranque, deja también libre un carril vecino del libre para que haya margen
+      const usar = (n < 3 ? otros.filter((l) => Math.abs(l - libre) !== 1 || Math.random() < 0.5) : otros).slice(0, n);
+      let alto = 0;
+      const fila = { libre, carriles: new Set(usar) };
+      for (const l of usar) { const v = nuevoVehiculo(l); v.fila = fila; cars.push(v); alto = Math.max(alto, v.h); }
+      filaTop = -alto;                                // borde de arriba de la fila nueva
+    }
+    // mover y chocar
+    const px = player.x - player.w / 2 + 4, py = player.y - player.h / 2 + 4, pw = player.w - 8, ph = player.h - 8;
+    // desde los 400 m algunos vehículos cambian de carril (con direccional antes)
+    if (!cambiosOn && dist >= DIST_CAMBIOS) { cambiosOn = true; flash = 2.2; banner = '¡Ojo! Cambian de carril'; }
+    if (cambiosOn) {
+      const nivel = Math.min(2, 1 + (dist - DIST_CAMBIOS) / 1500);
+      for (const c of cars) {
+        if (c.cambio || c.y < 0 || c.y + c.h > player.y - player.h / 2 - (flujo * 0.9 + 60)) continue;   // nunca justo encima del J5
+        const prob = { taxi: 0.55, sedan: 0.18, moto: 0.35, bus: 0.05 }[c.tipo] * nivel;
+        if (Math.random() > prob * dt) continue;
+        const dir = Math.random() < 0.5 ? -1 : 1;
+        const destino = [c.lane + dir, c.lane - dir].find((l) => l >= 0 && l < LANES && l !== c.fila.libre && !c.fila.carriles.has(l));
+        if (destino === undefined) continue;
+        c.fila.carriles.delete(c.lane); c.fila.carriles.add(destino);
+        c.cambio = { desde: c.x, hasta: laneX(destino), t: 0, dir: Math.sign(destino - c.lane) };
+        c.lane = destino;
+      }
+    }
+    for (const c of cars) {
+      c.y += flujo * dt;
+      if (c.cambio) {                                  // 0,7 s de direccional y 0,6 s moviéndose
+        const k = c.cambio; k.t += dt;
+        const p = Math.max(0, Math.min(1, (k.t - 0.7) / 0.6)), e = p * p * (3 - 2 * p);
+        c.x = k.desde + (k.hasta - k.desde) * e;
+        if (p >= 1 && k.t > 1.6) c.cambio = null;
+      }
+      const cx = c.x - c.w / 2 + 3, cw = c.w - 6;
+      if (px < cx + cw && px + pw > cx && py < c.y + c.h - 3 && py + ph > c.y + 3) { shake = 0.3; gameOver(); }
+    }
+    cars = cars.filter((c) => c.y < H + 40);
+    if (flash) flash = Math.max(0, flash - dt);
+  }
+  function render(dt) {
+    ctx.save();
+    if (shake) ctx.translate((Math.random() - 0.5) * 6, (Math.random() - 0.5) * 6);
+    dibujarCarretera(state === 'jugando' ? dt : 0);
+    for (const c of cars) dibujarVehiculo(c);
+    dibujarJ5(player.x, player.y);
+    ctx.restore();
+    if (flash > 0) {
+      ctx.fillStyle = `rgba(13,17,23,${Math.min(0.75, flash)})`; ctx.fillRect(0, H / 2 - 40, W, 80);
+      ctx.fillStyle = '#F85149'; ctx.font = 'bold 30px ui-monospace, monospace'; ctx.textAlign = 'center'; ctx.font = `bold ${banner.length > 12 ? 22 : 30}px ui-monospace, monospace`; ctx.fillText(banner, W / 2, H / 2 + 10);
+    }
+    $('dist').textContent = Math.floor(dist) + ' m';
+    $('best').textContent = 'Récord ' + Math.max(best, Math.floor(state === 'jugando' ? dist : 0)) + ' m';
+  }
+  function loop(now) {
+    if (state !== 'jugando') { render(0); return; }
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    update(dt); render(dt);
+    if (state === 'jugando') requestAnimationFrame(loop);
+  }
+  // pantalla inicial
+  msg.textContent = best ? `Récord: ${best} m` : '';
+  render(0);
+})();
+</script>
+</body>
+</html>
