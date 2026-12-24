@@ -51,12 +51,16 @@
   #radioVol { color: #8B949E; font-size: 12px; width: 14px; text-align: center; }
   #radioPanel { position: fixed; top: 96px; left: 50%; transform: translateX(-50%); width: min(340px, 92vw); z-index: 4; background: #0D1117F0; border: 1px solid #30363D; border-radius: 12px; padding: 12px; color: #E6EDF3; font-size: 13px; pointer-events: auto; box-sizing: border-box; }
   #radioPanel p { margin: 6px 0; color: #8B949E; line-height: 1.35; }
+  #ytNota { color: #FFA657 !important; }
+  #ytNota a { color: #79C0FF; }
   #radioLista { margin: 6px 0 10px; padding-left: 30px; max-height: 46vh; overflow: auto; }
   #radioLista li { padding: 6px 4px; cursor: pointer; border-radius: 6px; color: #C9D1D9; }
   #radioLista li.sonando { color: #39D353; font-weight: 700; }
   #radioLista li small { color: #8B949E; }
   #radioPanel input { width: 100%; box-sizing: border-box; padding: 10px; border-radius: 8px; border: 1px solid #30363D; background: #161B22; color: #E6EDF3; font: inherit; font-size: 13px; margin-bottom: 8px; }
   #radioPanel .row { justify-content: flex-start; }
+  #ytCaja.toca { outline: 3px solid #39D353; animation: tocaYt 0.8s infinite alternate; }
+  @keyframes tocaYt { to { outline-color: transparent; } }
   #ytCaja { position: fixed; top: 92px; right: max(4px, calc(50% - 196px)); z-index: 3; border-radius: 8px; overflow: hidden; border: 1px solid #3A4048; line-height: 0; }
   #poderes { position: fixed; display: flex; flex-direction: column; gap: 6px; z-index: 3; }
   #poderes button { pointer-events: auto; width: 52px; min-height: 44px; padding: 4px 2px; font-size: 11px; line-height: 1.1; border-radius: 10px; background: rgba(22,27,34,0.85); }
@@ -82,6 +86,7 @@
 <div id="radioPanel" class="hidden" role="dialog" aria-label="Ajustes del radio">
   <b>Radio del J5</b>
   <p>FM cambia entre <b>Plena FM</b> (ritmos de dembow del juego, sin internet) y <b>Plena 507</b>, la playlist del J5 con clásicos del reggae y reggaetón de Panamá (necesita internet). Toca una canción para ponerla:</p>
+  <p id="ytNota" class="hidden">Aquí YouTube está bloqueado (la vista previa no deja cargar videos de otros sitios), así que Plena 507 solo suena dentro del juego cuando lo abres desde GitHub Pages. Mientras tanto puedes <a id="ytAfuera" href="https://music.youtube.com/watch?v=K6ODlJhZm6A" target="_blank" rel="noopener">abrir la canción en YouTube Music</a> o poner Plena FM.</p>
   <ol id="radioLista"></ol>
   <div class="row"><button id="radioCerrar">Cerrar</button></div>
 </div>
@@ -2210,24 +2215,53 @@
   function plenaOn() { rAudio(); AC.resume(); rSig = AC.currentTime + 0.05; paso16 = 0; compas = 0; clearInterval(timerRadio); timerRadio = setInterval(rTic, 40); }
   function plenaOff() { clearInterval(timerRadio); timerRadio = null; }
   // --- YouTube ---
-  let yt = null, ytListo = false, ytCargando = false;
+  let yt = null, ytListo = false, ytCargando = false, ytReady = false, ytPend = null, ytVigia = null;
+  const ytEspera = [];
   function ytCargar(cb) {
     if (ytListo) return cb();
-    if (!ytCargando) { ytCargando = true; window.onYouTubeIframeAPIReady = () => { ytListo = true; cb(); }; const sc = document.createElement('script'); sc.src = 'https://www.youtube.com/iframe_api'; sc.onerror = () => { ytCargando = false; $('radioInfo').textContent = 'Sin internet: pon Plena FM'; }; document.head.appendChild(sc); }
+    ytEspera.push(cb);
+    if (!ytCargando) { ytCargando = true; window.onYouTubeIframeAPIReady = () => { ytListo = true; while (ytEspera.length) ytEspera.shift()(); }; const sc = document.createElement('script'); sc.src = 'https://www.youtube.com/iframe_api'; sc.onerror = ytBloqueado; document.head.appendChild(sc); setTimeout(() => { if (!ytListo) ytBloqueado(); }, 7000); }
+  }
+  function ytBloqueado() {
+    if (ytListo) return;
+    ytCargando = false; ytEspera.length = 0; $('ytCaja').classList.add('hidden');
+    $('ytNota').classList.remove('hidden');
+    if (radio.on && radio.est === 1) { $('radioInfo').textContent = navigator.onLine === false ? 'Sin internet: pon Plena FM' : 'YouTube bloqueado aquí · toca la pantalla'; abrirRadio(true); }
   }
   const IDS = CANCIONES.map((c) => c[0]);
+  function ytAviso(v) { $('ytCaja').classList.toggle('toca', v); }
+  // pone la canción k: carga ese video y lo reproduce (no depende de la lista interna de YouTube)
+  function ytPoner(k) {
+    radio.cancion = ((k % IDS.length) + IDS.length) % IDS.length;
+    pintarRadio();
+    if (!ytReady) { ytPend = radio.cancion; return; }
+    let actual = ''; try { actual = yt.getVideoData().video_id; } catch (e) {}
+    if (actual === IDS[radio.cancion]) yt.playVideo(); else yt.loadVideoById(IDS[radio.cancion]);
+    yt.setVolume(radio.vol * 100);
+    clearTimeout(ytVigia);
+    ytVigia = setTimeout(() => {                              // en algunos teléfonos YouTube no arranca solo
+      let st = -1; try { st = yt.getPlayerState(); } catch (e) {}
+      if (st !== 1 && st !== 3) { try { yt.playVideo(); } catch (e) {} setTimeout(() => { let s2 = -1; try { s2 = yt.getPlayerState(); } catch (e) {} if (s2 !== 1 && s2 !== 3 && radio.on && radio.est === 1) { ytAviso(true); $('radioInfo').textContent = 'Toca ▶ en el video para que suene'; } }, 1200); }
+    }, 2200);
+  }
   function ytOn(idx) {
-    if (idx != null) radio.cancion = idx;
+    if (idx != null) radio.cancion = ((idx % IDS.length) + IDS.length) % IDS.length;
     $('ytCaja').classList.remove('hidden');
     ytCargar(() => {
-      if (yt && yt.loadPlaylist) { yt.loadPlaylist(IDS, radio.cancion); yt.setVolume(radio.vol * 100); return; }
-      yt = new YT.Player('ytPlayer', { width: 160, height: 90, playerVars: { autoplay: 1, playsinline: 1, controls: 0, rel: 0, modestbranding: 1, disablekb: 1 },
-        events: { onReady: (e) => { e.target.setVolume(radio.vol * 100); e.target.loadPlaylist(IDS, radio.cancion); e.target.setLoop(true); },
-          onStateChange: () => { try { const k = yt.getPlaylistIndex(); if (k >= 0) radio.cancion = k; } catch (x) {} pintarRadio(); },
-          onError: () => { $('radioInfo').textContent = 'Esa no se puede poner aquí; sigue la próxima'; try { yt.nextVideo(); } catch (x) {} } } });
+      if (yt) return ytPoner(radio.cancion);
+      ytPend = radio.cancion;
+      yt = new YT.Player('ytPlayer', { width: 160, height: 90, videoId: IDS[radio.cancion], playerVars: { autoplay: 1, playsinline: 1, controls: 1, rel: 0, modestbranding: 1, disablekb: 1, fs: 0 },
+        events: {
+          onReady: () => { ytReady = true; const p = ytPend == null ? radio.cancion : ytPend; ytPend = null; ytPoner(p); },
+          onStateChange: (e) => {
+            if (e.data === 1) { ytAviso(false); clearTimeout(ytVigia); }
+            if (e.data === 0 && radio.on && radio.est === 1) ytPoner(radio.cancion + 1);      // terminó: la siguiente
+            pintarRadio();
+          },
+          onError: () => { $('radioInfo').textContent = 'Esa no se puede poner aquí; sigue la próxima'; setTimeout(() => { if (radio.on && radio.est === 1) ytPoner(radio.cancion + 1); }, 900); } } });
     });
   }
-  function ytOff() { try { yt && yt.pauseVideo(); } catch (e) {} $('ytCaja').classList.add('hidden'); }
+  function ytOff() { clearTimeout(ytVigia); try { ytReady && yt.pauseVideo(); } catch (e) {} ytAviso(false); $('ytCaja').classList.add('hidden'); }
   // --- controles ---
   function sonar() { plenaOff(); ytOff(); if (!radio.on) return pintarRadio(); if (radio.est === 0) plenaOn(); else ytOn(); pintarRadio(); }
   function pintarRadio() {
@@ -2242,13 +2276,13 @@
     $('radioPower').classList.toggle('on', radio.on);
     $('radioVol').textContent = Math.round(radio.vol * 10);
   }
-  function pintarLista() { const ol = $('radioLista'); if (!ol.children.length) ol.innerHTML = CANCIONES.map((c, k) => `<li data-k="${k}">${c[1]} <small>· ${c[2]}</small></li>`).join(''); [...ol.children].forEach((li, k) => li.classList.toggle('sonando', radio.on && radio.est === 1 && k === radio.cancion)); }
+  function pintarLista() { const a = $('ytAfuera'); if (a) a.href = 'https://music.youtube.com/watch?v=' + CANCIONES[radio.cancion][0]; const ol = $('radioLista'); if (!ol.children.length) ol.innerHTML = CANCIONES.map((c, k) => `<li data-k="${k}">${c[1]} <small>· ${c[2]}</small></li>`).join(''); [...ol.children].forEach((li, k) => li.classList.toggle('sonando', radio.on && radio.est === 1 && k === radio.cancion)); }
   function abrirRadio(v) { $('radioPanel').classList.toggle('hidden', !v); pintarLista(); }
   $('radioLista').addEventListener('click', (e) => { const li = e.target.closest('li'); if (!li) return; radio.on = true; radio.est = 1; plenaOff(); ytOn(+li.dataset.k); pintarRadio(); });
   const R$ = (id, fn) => $(id).addEventListener('click', (e) => { e.stopPropagation(); fn(); });
   R$('radioPower', () => { radio.on = !radio.on; sonar(); });
-  R$('radioSig', () => { if (!radio.on) radio.on = true; else if (radio.est === 0) { radio.pista++; compas = 0; } else { radio.cancion = (radio.cancion + 1) % CANCIONES.length; try { yt.nextVideo(); pintarRadio(); return; } catch (e) {} } sonar(); });
-  R$('radioAnt', () => { if (!radio.on) radio.on = true; else if (radio.est === 0) { radio.pista = (radio.pista + RIDDIMS.length - 1) % RIDDIMS.length; } else { radio.cancion = (radio.cancion + CANCIONES.length - 1) % CANCIONES.length; try { yt.previousVideo(); pintarRadio(); return; } catch (e) {} } sonar(); });
+  R$('radioSig', () => { if (!radio.on) radio.on = true; else if (radio.est === 0) { radio.pista++; compas = 0; } else { $('ytCaja').classList.remove('hidden'); ytOn(radio.cancion + 1); return; } sonar(); });
+  R$('radioAnt', () => { if (!radio.on) radio.on = true; else if (radio.est === 0) { radio.pista = (radio.pista + RIDDIMS.length - 1) % RIDDIMS.length; } else { $('ytCaja').classList.remove('hidden'); ytOn(radio.cancion - 1); return; } sonar(); });
   R$('radioBanda', () => { radio.on = true; radio.est = (radio.est + 1) % EMISORAS.length; sonar(); });
   R$('radioMas', () => { radio.vol = Math.min(1, radio.vol + 0.1); volumen(); });
   R$('radioMenos', () => { radio.vol = Math.max(0, radio.vol - 0.1); volumen(); });
